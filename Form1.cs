@@ -26,6 +26,7 @@ public partial class Form1 : Form
     private ToolStripMenuItem _manageJiraStoryMenuItem = null!;
     private ToolStripMenuItem _selectSalesforceOrgMenuItem = null!;
     private ToolStripMenuItem _reviewGitRepoMenuItem = null!;
+    private ToolStripMenuItem _deployGitChangesMenuItem = null!;
     private Label _quotaBadgeLabel = null!;
     private Panel _geminiStatusPanel = null!;
     private RichTextBox _geminiUserLabel = null!;
@@ -96,6 +97,7 @@ public partial class Form1 : Form
         _manageJiraStoryMenuItem = new ToolStripMenuItem("Manage Jira Story", null, async (_, _) => await OpenJiraStoryManagerAsync());
         _selectSalesforceOrgMenuItem = new ToolStripMenuItem("Select Salesforce Org", null, async (_, _) => await SelectSalesforceOrgAsync());
         _reviewGitRepoMenuItem = new ToolStripMenuItem("Review Git Repo", null, async (_, _) => await OpenGitReviewAsync());
+        _deployGitChangesMenuItem = new ToolStripMenuItem("Deploy Git Changes", null, async (_, _) => await DeployGitChangesAsync());
         _stopMenuItem = new ToolStripMenuItem("Stop", null, (_, _) => _cancellation?.Cancel()) { Enabled = false };
         actionsMenu.DropDownItems.AddRange(new ToolStripItem[]
         {
@@ -108,7 +110,8 @@ public partial class Form1 : Form
         repositoryMenu.DropDownItems.AddRange(new ToolStripItem[]
         {
             _selectSalesforceOrgMenuItem,
-            _reviewGitRepoMenuItem
+            _reviewGitRepoMenuItem,
+            _deployGitChangesMenuItem
         });
         menuStrip.Items.Add(actionsMenu);
         menuStrip.Items.Add(repositoryMenu);
@@ -933,6 +936,124 @@ public partial class Form1 : Form
             {
                 SetMainControlsEnabled(false);
             }
+        }
+    }
+
+    private async Task DeployGitChangesAsync()
+    {
+        var repoPath = _repoPathTextBox.Text.Trim();
+        var selectedOrg = _selectedSalesforceOrgAlias?.Trim();
+
+        if (string.IsNullOrWhiteSpace(selectedOrg))
+        {
+            MessageBox.Show(
+                this,
+                "Please select a Salesforce org from Config > Select Salesforce Org before deploying.",
+                "Salesforce Org Required",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        try
+        {
+            SetBusy(true, "Checking Git changes...");
+            var changedFiles = await _gitService.GetChangedFilesAsync(repoPath);
+            if (changedFiles.Count == 0)
+            {
+                MessageBox.Show(
+                    this,
+                    "No Git changes were found in the selected repository. Nothing to deploy.",
+                    "No Git Changes",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+
+            var deployableFiles = changedFiles
+                .Where(file => File.Exists(Path.Combine(repoPath, file.Path)))
+                .ToList();
+
+            if (deployableFiles.Count == 0)
+            {
+                MessageBox.Show(
+                    this,
+                    "Git changes were found, but none of them are deployable existing files. Deleted/missing files are not deployed by this action.",
+                    "No Deployable Changes",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
+            var skippedCount = changedFiles.Count - deployableFiles.Count;
+            var confirmationMessage = $"Deploy {deployableFiles.Count} changed file(s) to Salesforce org '{selectedOrg}'?";
+            if (skippedCount > 0)
+            {
+                confirmationMessage += $"{Environment.NewLine}{Environment.NewLine}{skippedCount} deleted/missing file(s) will be skipped.";
+            }
+
+            var confirmation = MessageBox.Show(
+                this,
+                confirmationMessage,
+                "Deploy Git Changes",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2);
+            if (confirmation != DialogResult.Yes)
+            {
+                return;
+            }
+
+            _cancellation = new CancellationTokenSource();
+            SetBusy(true, $"Deploying {deployableFiles.Count} Git change(s) to {selectedOrg}...");
+            Log($"Starting Salesforce deploy to {selectedOrg}. Changed files: {deployableFiles.Count}.");
+
+            var result = await _salesforceCliService.DeployChangedFilesAsync(
+                repoPath,
+                selectedOrg,
+                deployableFiles,
+                Log,
+                _cancellation.Token);
+
+            if (result.ExitCode == 0)
+            {
+                Log("Salesforce deploy completed successfully.");
+                MessageBox.Show(
+                    this,
+                    "Salesforce deploy completed successfully.",
+                    "Deploy Complete",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            else
+            {
+                var message = string.IsNullOrWhiteSpace(result.StandardError)
+                    ? result.StandardOutput
+                    : result.StandardError;
+                Log($"Salesforce deploy failed with exit code {result.ExitCode}.");
+                MessageBox.Show(
+                    this,
+                    string.IsNullOrWhiteSpace(message) ? $"Salesforce deploy failed with exit code {result.ExitCode}." : message,
+                    "Deploy Failed",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Log("Salesforce deploy cancelled.");
+            MessageBox.Show(this, "Salesforce deploy was cancelled.", "Deploy Cancelled", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            Log("Salesforce deploy error: " + ex.Message);
+            MessageBox.Show(this, ex.Message, "Deploy Git Changes", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _cancellation?.Dispose();
+            _cancellation = null;
+            SetBusy(false);
         }
     }
 
@@ -1846,6 +1967,7 @@ p { line-height: 1.5; }
         _manageJiraStoryMenuItem.Enabled = enabled;
         _selectSalesforceOrgMenuItem.Enabled = enabled;
         _reviewGitRepoMenuItem.Enabled = enabled;
+        _deployGitChangesMenuItem.Enabled = enabled;
         _browseButton.Enabled = enabled;
         _repoPathTextBox.Enabled = enabled;
         _approvalModeComboBox.Enabled = enabled;
@@ -1897,6 +2019,7 @@ p { line-height: 1.5; }
         _manageJiraStoryMenuItem.Enabled = !busy;
         _selectSalesforceOrgMenuItem.Enabled = !busy;
         _reviewGitRepoMenuItem.Enabled = !busy;
+        _deployGitChangesMenuItem.Enabled = !busy;
         _stopMenuItem.Enabled = busy;
         _browseButton.Enabled = !busy;
         _repoPathTextBox.Enabled = !busy;
